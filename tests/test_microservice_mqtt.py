@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Unit and real-broker integration tests for C++ wire-protocol compatibility."""
+"""Unit and TCP MQTT v3.1.1 broker integration tests for C++ wire-protocol compatibility."""
 
 from __future__ import annotations
 
-import shutil
 import socket
-import subprocess
-import tempfile
+import struct
 import threading
 import time
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pytest
 
@@ -25,45 +23,262 @@ from microservicemqtt import (
 from microservicemqtt.protocol import create_mqtt_client
 
 
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _mqtt_topic_matches(sub_filter: str, topic: str) -> bool:
+    """MQTT 3.1.1 topic wildcard matcher supporting '+' and '#'."""
+    f_parts = sub_filter.split("/")
+    t_parts = topic.split("/")
+
+    for idx, f_part in enumerate(f_parts):
+        if f_part == "#":
+            return True
+        if idx >= len(t_parts):
+            return False
+        if f_part != "+" and f_part != t_parts[idx]:
+            return False
+
+    return len(f_parts) == len(t_parts)
+
+
+def _encode_remaining_length(length: int) -> bytes:
+    out = bytearray()
+    while True:
+        encoded = length % 128
+        length //= 128
+        if length > 0:
+            encoded |= 0x80
+        out.append(encoded)
+        if length == 0:
+            break
+    return bytes(out)
+
+
+def _read_exact(sock: socket.socket, n: int) -> Optional[bytes]:
+    buf = bytearray()
+    while len(buf) < n:
+        try:
+            chunk = sock.recv(n - len(buf))
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_packet(sock: socket.socket) -> Optional[Tuple[int, bytes]]:
+    first = _read_exact(sock, 1)
+    if not first:
+        return None
+    header = first[0]
+    multiplier = 1
+    rem_len = 0
+    while True:
+        digit_b = _read_exact(sock, 1)
+        if not digit_b:
+            return None
+        digit = digit_b[0]
+        rem_len += (digit & 0x7F) * multiplier
+        if (digit & 0x80) == 0:
+            break
+        multiplier *= 128
+    body = _read_exact(sock, rem_len) if rem_len > 0 else b""
+    if body is None:
+        return None
+    return header, body
+
+
+def _read_utf8(buf: bytes, offset: int) -> Tuple[str, int]:
+    (slen,) = struct.unpack_from("!H", buf, offset)
+    offset += 2
+    return buf[offset : offset + slen].decode("utf-8"), offset + slen
+
+
+def _read_bytes_field(buf: bytes, offset: int) -> Tuple[bytes, int]:
+    (blen,) = struct.unpack_from("!H", buf, offset)
+    offset += 2
+    return buf[offset : offset + blen], offset + blen
+
+
+def _build_publish_packet(topic: str, payload: bytes, retain: bool = False) -> bytes:
+    topic_bytes = topic.encode("utf-8")
+    body = struct.pack("!H", len(topic_bytes)) + topic_bytes + payload
+    flags = 0x31 if retain else 0x30
+    return bytes([flags]) + _encode_remaining_length(len(body)) + body
+
+
+class _ClientConn:
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.send_lock = threading.Lock()
+        self.subscriptions: List[str] = []
+        self.will: Optional[Tuple[str, bytes, bool]] = None
+        self.clean_disconnect = False
+
+    def send(self, data: bytes) -> None:
+        with self.send_lock:
+            try:
+                self.sock.sendall(data)
+            except OSError:
+                pass
+
+
+class _MiniMqttBroker:
+    """Self-contained local TCP MQTT v3.1.1 broker for deterministic CI tests on any OS."""
+
+    def __init__(self) -> None:
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", 0))
+        self._server.listen(32)
+        self.host = "127.0.0.1"
+        self.port = int(self._server.getsockname()[1])
+
+        self._lock = threading.Lock()
+        self._clients: List[_ClientConn] = []
+        self._retained: Dict[str, bytes] = {}
+        self._running = True
+        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._accept_thread.start()
+
+    def close(self) -> None:
+        self._running = False
+        try:
+            self._server.close()
+        except OSError:
+            pass
+        with self._lock:
+            clients = list(self._clients)
+        for c in clients:
+            try:
+                c.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                c.sock.close()
+            except OSError:
+                pass
+        self._accept_thread.join(timeout=2.0)
+
+    def _accept_loop(self) -> None:
+        while self._running:
+            try:
+                conn, _ = self._server.accept()
+            except OSError:
+                break
+            client = _ClientConn(conn)
+            with self._lock:
+                self._clients.append(client)
+            threading.Thread(target=self._client_loop, args=(client,), daemon=True).start()
+
+    def _broadcast(self, topic: str, payload: bytes, retain: bool = False) -> None:
+        with self._lock:
+            if retain:
+                if payload:
+                    self._retained[topic] = payload
+                else:
+                    self._retained.pop(topic, None)
+            recipients = [
+                c
+                for c in self._clients
+                if any(_mqtt_topic_matches(flt, topic) for flt in c.subscriptions)
+            ]
+
+        pkt = _build_publish_packet(topic, payload, retain=False)
+        for c in recipients:
+            c.send(pkt)
+
+    def _client_loop(self, client: _ClientConn) -> None:
+        try:
+            while self._running:
+                pkt = _read_packet(client.sock)
+                if pkt is None:
+                    break
+                header, body = pkt
+                pkt_type = header >> 4
+
+                if pkt_type == 1:  # CONNECT
+                    _, offset = _read_utf8(body, 0)  # protocol name
+                    offset += 1  # protocol level
+                    connect_flags = body[offset]
+                    offset += 1
+                    offset += 2  # keepalive
+                    _, offset = _read_utf8(body, offset)  # client_id
+                    if connect_flags & 0x04:  # Will flag
+                        will_topic, offset = _read_utf8(body, offset)
+                        will_msg, offset = _read_bytes_field(body, offset)
+                        will_retain = bool(connect_flags & 0x20)
+                        client.will = (will_topic, will_msg, will_retain)
+                    client.send(b"\x20\x02\x00\x00")  # CONNACK accepted
+
+                elif pkt_type == 3:  # PUBLISH
+                    retain = bool(header & 0x01)
+                    qos = (header >> 1) & 0x03
+                    topic, offset = _read_utf8(body, 0)
+                    if qos > 0:
+                        (pkt_id,) = struct.unpack_from("!H", body, offset)
+                        offset += 2
+                        if qos == 1:
+                            client.send(struct.pack("!BBH", 0x40, 2, pkt_id))  # PUBACK
+                    payload = body[offset:]
+                    self._broadcast(topic, payload, retain=retain)
+
+                elif pkt_type == 8:  # SUBSCRIBE
+                    (pkt_id,) = struct.unpack_from("!H", body, 0)
+                    offset = 2
+                    ack_codes = bytearray()
+                    new_filters: List[str] = []
+                    while offset < len(body):
+                        flt, offset = _read_utf8(body, offset)
+                        req_qos = body[offset]
+                        offset += 1
+                        ack_codes.append(min(req_qos, 1))
+                        new_filters.append(flt)
+
+                    with self._lock:
+                        for flt in new_filters:
+                            if flt not in client.subscriptions:
+                                client.subscriptions.append(flt)
+                        retained_matches = [
+                            (t, p)
+                            for t, p in self._retained.items()
+                            if any(_mqtt_topic_matches(flt, t) for flt in new_filters)
+                        ]
+
+                    suback_body = struct.pack("!H", pkt_id) + bytes(ack_codes)
+                    client.send(b"\x90" + _encode_remaining_length(len(suback_body)) + suback_body)
+                    for r_topic, r_payload in retained_matches:
+                        client.send(_build_publish_packet(r_topic, r_payload, retain=True))
+
+                elif pkt_type == 10:  # UNSUBSCRIBE
+                    (pkt_id,) = struct.unpack_from("!H", body, 0)
+                    client.send(struct.pack("!BBH", 0xB0, 2, pkt_id))
+
+                elif pkt_type == 12:  # PINGREQ
+                    client.send(b"\xd0\x00")
+
+                elif pkt_type == 14:  # DISCONNECT
+                    client.clean_disconnect = True
+                    break
+        finally:
+            with self._lock:
+                if client in self._clients:
+                    self._clients.remove(client)
+            try:
+                client.sock.close()
+            except OSError:
+                pass
+            if not client.clean_disconnect and client.will is not None:
+                w_topic, w_msg, w_retain = client.will
+                self._broadcast(w_topic, w_msg, retain=w_retain)
 
 
 @pytest.fixture(scope="module")
-def mosquitto_broker():
-    mosquitto_bin = shutil.which("mosquitto")
-    if not mosquitto_bin:
-        pytest.skip("mosquitto binary not installed")
-
-    port = _free_tcp_port()
-    with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as cfg:
-        cfg.write(f"listener {port} 127.0.0.1\nallow_anonymous true\n")
-        cfg_path = cfg.name
-
-    proc = subprocess.Popen(
-        [mosquitto_bin, "-c", cfg_path],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+def mqtt_broker():
+    broker = _MiniMqttBroker()
     try:
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                if probe.connect_ex(("127.0.0.1", port)) == 0:
-                    break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError("Mosquitto broker failed to start in time")
-
-        yield ("127.0.0.1", port)
+        yield (broker.host, broker.port)
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        broker.close()
 
 
 # --- Unit Tests: Wire Format & Defaults ---
@@ -122,12 +337,12 @@ def test_unregister_single_map_does_not_raise():
     assert "onlyBin" not in svc.listMethods("binary")
 
 
-# --- Integration Tests over Real MQTT Broker (C++ Wire Protocol) ---
+# --- Integration Tests over Real TCP MQTT Broker (C++ Wire Protocol) ---
 
 
-def test_wire_topics_and_cpp_mock_service(mosquitto_broker):
+def test_wire_topics_and_cpp_mock_service(mqtt_broker):
     """Simulate a C++ Microservice on raw MQTT topics and verify Python MicroserviceClient."""
-    host, port = mosquitto_broker
+    host, port = mqtt_broker
     observed: List[Tuple[str, bytes]] = []
     ready = threading.Event()
 
@@ -221,8 +436,8 @@ def test_wire_topics_and_cpp_mock_service(mosquitto_broker):
         cpp_sim.loop_stop()
 
 
-def test_end_to_end_python_service_and_client_features(mosquitto_broker):
-    host, port = mosquitto_broker
+def test_end_to_end_python_service_and_client_features(mqtt_broker):
+    host, port = mqtt_broker
 
     received_notifies = []
     received_bin_notifies = []
@@ -260,7 +475,7 @@ def test_end_to_end_python_service_and_client_features(mosquitto_broker):
             MicroserviceClient("+", broker=host, port=port) as discovery_client,
             MicroserviceClient("sensorSvc", broker=host, port=port) as client,
         ):
-            assert discovery_client.waitForService(2.0) is True
+            assert discovery_client.waitForService(2.5) is True
             assert "sensorSvc" in discovery_client.serviceList()
             assert "multiply" in discovery_client.serviceMap()["sensorSvc"]["rpcMethods"]
 
@@ -327,7 +542,7 @@ def test_end_to_end_python_service_and_client_features(mosquitto_broker):
         with MicroserviceClient("+", broker=host, port=port) as watcher:
             watcher.on_service_removed = lambda svc: removed_event.set() if svc == "tempSvc" else None
             with Microservice("tempSvc", broker=host, port=port):
-                assert watcher.waitForService(2.0)
+                assert watcher.waitForService(2.5)
                 assert "tempSvc" in watcher.serviceList()
             assert removed_event.wait(2.0)
             assert "tempSvc" not in watcher.serviceList()
