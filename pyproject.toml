@@ -2,8 +2,7 @@
 requires = [
     "setuptools>=42",
     "wheel",
-	"setuptools-git-versioning",
-	"paho-mqtt"
+    "setuptools-git-versioning"
 ]
 build-backend = "setuptools.build_meta"
 
